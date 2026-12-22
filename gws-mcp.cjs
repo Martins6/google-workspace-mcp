@@ -18,6 +18,8 @@
  *   - gmail_send requires an explicit `account` (no default identity).
  *   - The only Drive write tool pins uploads to the folder named by
  *     AGENT_DRIVE_FOLDER and ignores caller-supplied parents.
+ *   - drive_download is opt-in: it requires the account capability
+ *     "drive.download", and GOOGLE_DISABLED_TOOLS can hide any tool server-wide.
  */
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -38,6 +40,35 @@ const ACCOUNTS_FILE = expandHome(
 );
 const AGENT_FOLDER_NAME = process.env.AGENT_DRIVE_FOLDER || "agent";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const NON_DOWNLOADABLE_MIMES = new Set([
+  "application/vnd.google-apps.shortcut",
+  "application/vnd.google-apps.drive-sdk",
+]);
+// Export targets for Google Docs, Sheets and Slides (drive_download `format`).
+const EXPORT_MIME_TYPES = {
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  txt: "text/plain",
+  md: "text/markdown",
+  html: "text/html",
+  rtf: "application/rtf",
+  odt: "application/vnd.oasis.opendocument.text",
+  epub: "application/epub+zip",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  svg: "image/svg+xml",
+};
+const DISABLED_TOOLS = new Set(
+  String(process.env.GOOGLE_DISABLED_TOOLS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
 
 const ENV = { ...process.env };
 // Some sandboxes cannot read the macOS Keychain for TLS roots. Fall back to the
@@ -54,7 +85,7 @@ function loadRegistry() {
   } catch (e) {
     throw new Error(
       `cannot read accounts registry at ${ACCOUNTS_FILE}: ${e.message}\n` +
-        `Create it with: {"default":"personal","accounts":{"personal":{"email":"you@example.com","configDir":"~/.config/gws/accounts/personal","credentials":"~/.config/gws/accounts/personal/credentials-export.json","capabilities":["calendar.read","calendar.write","gmail.read","gmail.send","drive.read","drive.write"]}}}`
+        `Create it with: {"default":"personal","accounts":{"personal":{"email":"you@example.com","configDir":"~/.config/gws/accounts/personal","credentials":"~/.config/gws/accounts/personal/credentials-export.json","capabilities":["calendar.read","calendar.write","gmail.read","gmail.send","drive.read","drive.download","drive.write"]}}}`
     );
   }
   const registry = JSON.parse(raw);
@@ -189,6 +220,19 @@ function resolveAgentFolder(accountName) {
   if (!file) throw new Error(`Drive folder "${AGENT_FOLDER_NAME}" not found for account "${key}"`);
   agentFolderCache.set(key, file.id);
   return file.id;
+}
+
+function exportMimeType(format) {
+  if (!format) return EXPORT_MIME_TYPES.pdf;
+  const key = String(format).trim().toLowerCase();
+  if (key.includes("/")) return key;
+  const mime = EXPORT_MIME_TYPES[key];
+  if (!mime) {
+    throw new Error(
+      `unknown export format "${format}". Use: ${Object.keys(EXPORT_MIME_TYPES).join(", ")} (or a MIME type)`
+    );
+  }
+  return mime;
 }
 
 const ACCOUNT_PROP = {
@@ -502,6 +546,69 @@ const TOOLS = [
     },
   },
   {
+    name: "drive_download",
+    description:
+      "Download a Drive file to an absolute local path. Regular files use files.get alt=media; Google Docs, Sheets and Slides are exported instead (pdf by default; `format` takes pdf, docx, xlsx, pptx, csv, tsv, txt, md, html, rtf, odt, epub, png, jpg, svg, or a MIME type). Requires the account capability \"drive.download\".",
+    inputSchema: {
+      type: "object",
+      properties: {
+        account: ACCOUNT_PROP,
+        id: { type: "string", minLength: 1, description: "Drive file id." },
+        path: { type: "string", minLength: 1, description: "Absolute local path to write." },
+        format: {
+          type: "string",
+          description:
+            "Export format for Google Docs/Sheets/Slides (pdf, docx, xlsx, pptx, csv, tsv, txt, md, html, rtf, odt, epub, png, jpg, svg, or a MIME type). Default: pdf.",
+        },
+      },
+      required: ["id", "path"],
+    },
+    run: ({ account, id, path: dest, format }) => {
+      requireCapability(account, "drive.download");
+      if (!path.isAbsolute(dest)) throw new Error("path must be absolute");
+      const meta = runGws(
+        ["drive", "files", "get", "--params", q({ fileId: id, fields: "id,name,mimeType,size" })],
+        { account }
+      );
+      if (meta.mimeType === FOLDER_MIME) {
+        throw new Error(`"${id}" is a folder; drive_download needs a file id`);
+      }
+      if (NON_DOWNLOADABLE_MIMES.has(meta.mimeType)) {
+        throw new Error(`"${id}" (${meta.mimeType}) cannot be downloaded`);
+      }
+      const isNative = String(meta.mimeType || "").startsWith("application/vnd.google-apps.");
+      const exportMime = isNative ? exportMimeType(format) : null;
+      const dir = path.dirname(dest);
+      fs.mkdirSync(dir, { recursive: true });
+      const base = path.basename(dest);
+      // gws resolves --output/--upload paths only under its own cwd, so run it
+      // from the destination directory and pass the bare filename.
+      const args = isNative
+        ? ["drive", "files", "export", "--params", q({ fileId: id, mimeType: exportMime }), "--output", base]
+        : ["drive", "files", "get", "--params", q({ fileId: id, alt: "media" }), "--output", base];
+      const res = runGws(args, { account, cwd: dir });
+      // gws normally writes the --output file itself. Two quirks to absorb:
+      // export builds that ignore --output save to res.saved_file instead, and
+      // JSON-content responses are printed to stdout rather than saved.
+      if (!fs.existsSync(dest) && res && res.saved_file) {
+        const from = path.isAbsolute(res.saved_file) ? res.saved_file : path.join(dir, res.saved_file);
+        if (fs.existsSync(from)) fs.renameSync(from, dest);
+      }
+      if (!fs.existsSync(dest) && !isNative && res && typeof res === "object" && !res.saved_file) {
+        fs.writeFileSync(dest, JSON.stringify(res, null, 2) + "\n");
+      }
+      if (!fs.existsSync(dest)) throw new Error("gws did not write the download file");
+      return {
+        id: meta.id || id,
+        name: meta.name,
+        mimeType: meta.mimeType,
+        path: dest,
+        ...(exportMime ? { exportedAs: exportMime } : {}),
+        bytes: fs.statSync(dest).size,
+      };
+    },
+  },
+  {
     name: "agent_folder",
     description:
       "Return the id and web link of the Drive folder that uploads are pinned to, for the selected account.",
@@ -538,9 +645,9 @@ rl.on("line", (line) => {
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "google-workspace", version: "0.3.0" },
+        serverInfo: { name: "google-workspace", version: "0.4.0" },
         instructions:
-          "Google Workspace tools backed by the gws CLI. Multiple accounts are supported; call `accounts` to see names and capabilities. Reads are safe; gmail_send requires an explicit account, and Drive uploads are pinned to the account's 'agent' folder.",
+          "Google Workspace tools backed by the gws CLI. Multiple accounts are supported; call `accounts` to see names and capabilities. Reads are safe; gmail_send requires an explicit account, Drive uploads are pinned to the account's 'agent' folder, and Drive downloads require the account's 'drive.download' capability.",
       },
     });
   }
@@ -552,7 +659,9 @@ rl.on("line", (line) => {
       jsonrpc: "2.0",
       id,
       result: {
-        tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        tools: TOOLS.filter((t) => !DISABLED_TOOLS.has(t.name)).map(
+          ({ name, description, inputSchema }) => ({ name, description, inputSchema })
+        ),
       },
     });
   }
@@ -562,6 +671,13 @@ rl.on("line", (line) => {
     const args = (params && params.arguments) || {};
     const tool = TOOLS.find((t) => t.name === name);
     if (!tool) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${name}` } });
+    if (DISABLED_TOOLS.has(name)) {
+      return send({
+        jsonrpc: "2.0",
+        id,
+        result: { ...text(`tool "${name}" is disabled (GOOGLE_DISABLED_TOOLS)`), isError: true },
+      });
+    }
     try {
       return send({ jsonrpc: "2.0", id, result: text(tool.run(args)) });
     } catch (e) {
