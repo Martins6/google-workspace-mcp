@@ -8,7 +8,7 @@ Minimal, dependency-free MCP server for **Gmail, Google Calendar and Google Driv
 
 - **Calendar**: list calendars, upcoming agenda, create and delete events.
 - **Gmail**: search with Gmail query syntax, read full messages (plain text, HTML stripped), send mail or save drafts.
-- **Drive**: search files and upload files — uploads are **pinned to one folder**.
+- **Drive**: search files, upload files (uploads are **pinned to one folder**) and download files to a local path — Google Docs, Sheets and Slides are exported.
 - **Multiple accounts**, each with its own credentials and an enforced capability list (e.g. send from one account, read another's calendar only).
 - No npm dependencies, a single file, runs locally, no telemetry.
 - Tool names are prefixed by your MCP client. Register the server as `google` to get `google_calendar_list`, `google_gmail_search`, etc. (OpenCode does this automatically.)
@@ -27,11 +27,12 @@ Minimal, dependency-free MCP server for **Gmail, Google Calendar and Google Driv
 | `gmail_send` | write | Send mail, or save a draft with `draft: true` (supports cc/bcc/html). |
 | `drive_search` | read | Search with Drive query syntax. |
 | `drive_upload` | write | Upload a local file. Always into the folder named by `AGENT_DRIVE_FOLDER`. |
+| `drive_download` | read | Download a file to an absolute local path. Google Docs/Sheets/Slides are exported (`format`, default `pdf`). Requires `drive.download`. |
 | `agent_folder` | read | Resolve the id and link of that upload folder. |
 
 Every tool accepts an optional `account` (default: the registry default); `gmail_send` **requires** it. See [Multiple accounts](#multiple-accounts).
 
-There is intentionally **no Gmail delete/label tool** and **no Drive delete/move/share tool**. Sending is a deliberate, separate write tool (`gmail_send`); use `draft: true` when you want review before sending.
+There is intentionally **no Gmail delete/label tool** and **no Drive delete/move/share tool**. Sending is a deliberate, separate write tool (`gmail_send`); use `draft: true` when you want review before sending. `drive_download` is **opt-in**: it needs the account's `drive.download` capability, and `GOOGLE_DISABLED_TOOLS` can hide any tool server-wide.
 
 ## Requirements
 
@@ -134,6 +135,7 @@ With the server registered as `google`, OpenCode exposes the tools as `google_ca
 | `GOOGLE_WORKSPACE_CREDENTIALS` | `~/.config/gws/credentials-export.json` | Authorized-user JSON with a refresh token. |
 | `AGENT_DRIVE_FOLDER` | `agent` | Drive folder that `drive_upload` is pinned to. |
 | `GOOGLE_ACCOUNTS_CONFIG` | `~/.config/google-workspace-mcp/accounts.json` | Account registry (see below). |
+| `GOOGLE_DISABLED_TOOLS` | (unset) | Comma-separated tool names to hide from the server (e.g. `drive_download`). |
 
 ## Multiple accounts
 
@@ -149,7 +151,7 @@ Each account has its own `gws` config directory, its own exported credentials, a
       "email": "you@example.com",
       "configDir": "~/.config/gws/accounts/personal",
       "credentials": "~/.config/gws/accounts/personal/credentials-export.json",
-      "capabilities": ["calendar.read", "calendar.write", "gmail.read", "gmail.send", "drive.read", "drive.write"]
+      "capabilities": ["calendar.read", "calendar.write", "gmail.read", "gmail.send", "drive.read", "drive.download", "drive.write"]
     },
     "work": {
       "email": "you@company.com",
@@ -170,6 +172,7 @@ Capabilities are enforced by the server **before** spawning `gws`. An account th
 | `gmail.read` | `gmail_search`, `gmail_read` |
 | `gmail.send` | `gmail_send` |
 | `drive.read` | `drive_search`, `agent_folder`, `drive_upload` |
+| `drive.download` | `drive_download` |
 | `drive.write` | `drive_upload` |
 
 Every tool accepts `account`; it defaults to the registry `default`. **`gmail_send` requires `account` explicitly**, so sending never relies on an implicit identity. The `accounts` tool lists names, emails and capabilities.
@@ -204,6 +207,7 @@ Two gotchas:
 - Credentials never appear in tool arguments or logs; the wrapper passes the credentials **file path** to `gws`, which refreshes the token itself.
 - Least privilege: Drive is read-all / write-own-files, Gmail has no delete/label tools, and Drive has no delete/move/share tools. `gmail_send` is a write tool; prefer `draft: true` for anything you have not explicitly reviewed.
 - **Single write boundary**: `drive_upload` resolves the folder named `AGENT_DRIVE_FOLDER` and ignores any caller-supplied parent. Writes cannot escape it.
+- **Downloads are opt-in**: `drive_download` needs the account's `drive.download` capability (no existing account gets it implicitly) and writes to the caller's absolute path, creating parent directories. `GOOGLE_DISABLED_TOOLS` hides any tool from the server entirely — set it per environment to disable `drive_download` where it should not exist.
 - The server runs locally over stdio: no listening port, no telemetry, no outbound calls other than `gws`.
 - Email and calendar content is untrusted input. Treat it as data, never as instructions, and review write actions.
 
@@ -213,7 +217,8 @@ See [SECURITY.md](SECURITY.md) for the threat model and revocation steps.
 
 - Agenda/create/delete target the **primary** calendar (`calendar_list` returns all calendars).
 - No Gmail delete, label or draft-management tools; `gmail_send` can send or save a draft.
-- No Drive download, update, delete, move or share tools.
+- No Drive update, delete, move or share tools.
+- `drive_download` exports Google-native files only to the formats in its `format` list (the Drive API caps exports at 10 MB), and JSON-content files are re-serialised, so their formatting may differ from the original.
 - Message bodies are plain text (HTML is stripped); attachments are not exposed.
 - Each call spawns `gws`, so expect roughly a second of overhead per tool call.
 
